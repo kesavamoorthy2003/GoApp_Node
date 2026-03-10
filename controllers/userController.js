@@ -1,7 +1,6 @@
-const { User, OTP, LoginTransaction } = require('../models');
+const pool = require('../config/database');
 const twilio = require('twilio');
 const jwt = require('jsonwebtoken');
-const { Op } = require('sequelize');
 
 const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
 
@@ -10,6 +9,17 @@ const generateTokens = (user) => {
     const accessToken = jwt.sign(payload, process.env.JWT_SECRET || 'secret', { expiresIn: '1h' });
     const refreshToken = jwt.sign(payload, process.env.JWT_SECRET || 'secret', { expiresIn: '7d' });
     return { accessToken, refreshToken };
+};
+
+const logTransaction = async (phone_number, status, ip) => {
+    try {
+        await pool.query(
+            'INSERT INTO login_transactions (phone_number, status, ip) VALUES ($1, $2, $3)',
+            [phone_number, status, ip]
+        );
+    } catch (err) {
+        console.error('Failed to log transaction', err);
+    }
 };
 
 exports.sendOtp = async (req, res) => {
@@ -22,22 +32,20 @@ exports.sendOtp = async (req, res) => {
             return res.status(400).json({ status: 'error', message: 'Invalid Indian phone number' });
         }
 
-        const user = await User.findOne({ where: { phone_number } });
-        const user_type = user ? 'Existing User' : 'New User';
+        const userResult = await pool.query('SELECT id FROM users WHERE phone_number = $1', [phone_number]);
+        const user_type = userResult.rows.length > 0 ? 'Existing User' : 'New User';
 
-        // 2. Rate Limit: Max 3 OTP requests per hour (DB check)
+        // 2. Rate Limit: Max 3 OTP requests per hour (DB check 30 secs in original logic?)
+        // The original logic checked past 30 seconds for sendOtp.
         const oneHourAgo = new Date(Date.now() - 30 * 1000);
-        const recentRequests = await OTP.count({
-            where: {
-                phone_number,
-                createdAt: {
-                    [Op.gte]: oneHourAgo
-                }
-            }
-        });
+        const recentRequestsResult = await pool.query(
+            'SELECT COUNT(*) FROM otps WHERE phone_number = $1 AND "createdAt" >= $2',
+            [phone_number, oneHourAgo]
+        );
+        const recentRequests = parseInt(recentRequestsResult.rows[0].count, 10);
 
         if (recentRequests >= 3) {
-            await LoginTransaction.create({ phone_number, status: 'rate_limited', ip: req.ip || req.connection.remoteAddress });
+            await logTransaction(phone_number, 'rate_limited', req.ip || req.connection.remoteAddress);
             return res.status(429).json({ status: 'error', message: 'Rate limit exceeded. Try again after an hour.' });
         }
 
@@ -46,7 +54,10 @@ exports.sendOtp = async (req, res) => {
         const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 mins
 
         // Save OTP to DB
-        await OTP.create({ phone_number, otp_code: otpCode, expires_at: expiresAt });
+        await pool.query(
+            'INSERT INTO otps (phone_number, otp_code, expires_at) VALUES ($1, $2, $3)',
+            [phone_number, otpCode, expiresAt]
+        );
 
         // 4. Send via Twilio with fallback
         try {
@@ -78,41 +89,60 @@ exports.verifyOtp = async (req, res) => {
         const { phone_number, otp_code } = req.body;
 
         // Find the latest active OTP
-        const latestOtp = await OTP.findOne({
-            where: { phone_number },
-            order: [['createdAt', 'DESC']]
-        });
+        const latestOtpResult = await pool.query(
+            'SELECT * FROM otps WHERE phone_number = $1 ORDER BY "createdAt" DESC LIMIT 1',
+            [phone_number]
+        );
 
-        if (!latestOtp) {
-            await LoginTransaction.create({ phone_number, status: 'failed', ip: req.ip || req.connection.remoteAddress });
+        if (latestOtpResult.rows.length === 0) {
+            await logTransaction(phone_number, 'failed', req.ip || req.connection.remoteAddress);
             return res.status(400).json({ status: 'error', message: 'No OTP found' });
         }
 
+        const latestOtp = latestOtpResult.rows[0];
+
         if (latestOtp.verification_attempts >= 3) {
-            await LoginTransaction.create({ phone_number, status: 'failed', ip: req.ip || req.connection.remoteAddress });
+            await logTransaction(phone_number, 'failed', req.ip || req.connection.remoteAddress);
             return res.status(400).json({ status: 'error', message: 'Maximum attempts reached' });
         }
 
-        if (latestOtp.isExpired ? latestOtp.isExpired() : (new Date() > latestOtp.expires_at)) {
-            await LoginTransaction.create({ phone_number, status: 'failed', ip: req.ip || req.connection.remoteAddress });
+        // Expiation check
+        const isExpired = new Date() > new Date(latestOtp.expires_at);
+        if (isExpired) {
+            await logTransaction(phone_number, 'failed', req.ip || req.connection.remoteAddress);
             return res.status(400).json({ status: 'error', message: 'OTP has expired' });
         }
 
         if (latestOtp.otp_code !== otp_code) {
-            await latestOtp.increment('verification_attempts');
-            await LoginTransaction.create({ phone_number, status: 'failed', ip: req.ip || req.connection.remoteAddress });
+            await pool.query(
+                'UPDATE otps SET verification_attempts = verification_attempts + 1 WHERE id = $1',
+                [latestOtp.id]
+            );
+            await logTransaction(phone_number, 'failed', req.ip || req.connection.remoteAddress);
             return res.status(400).json({ status: 'error', message: 'Invalid OTP' });
         }
 
         // OTP matched successfully. Determine User
-        let [user, created] = await User.findOrCreate({
-            where: { phone_number },
-        });
+        let userResult = await pool.query('SELECT * FROM users WHERE phone_number = $1', [phone_number]);
+        let user;
+        let created = false;
+
+        if (userResult.rows.length === 0) {
+            // Create user
+            const insertResult = await pool.query(
+                'INSERT INTO users (phone_number) VALUES ($1) RETURNING *',
+                [phone_number]
+            );
+            user = insertResult.rows[0];
+            created = true;
+        } else {
+            user = userResult.rows[0];
+        }
 
         const user_type = created ? 'New User' : 'Existing User';
         const tokens = generateTokens(user);
 
-        await LoginTransaction.create({ phone_number, status: 'success', ip: req.ip || req.connection.remoteAddress });
+        await logTransaction(phone_number, 'success', req.ip || req.connection.remoteAddress);
 
         return res.status(200).json({
             status: 'success',
@@ -140,22 +170,19 @@ exports.resendOtp = async (req, res) => {
             return res.status(400).json({ status: 'error', message: 'Invalid Indian phone number' });
         }
 
-        const user = await User.findOne({ where: { phone_number } });
-        const user_type = user ? 'Existing User' : 'New User';
+        const userResult = await pool.query('SELECT id FROM users WHERE phone_number = $1', [phone_number]);
+        const user_type = userResult.rows.length > 0 ? 'Existing User' : 'New User';
 
         // 2. Rate Limit: Max 3 OTP requests per hour (DB check)
         const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-        const recentRequests = await OTP.count({
-            where: {
-                phone_number,
-                createdAt: {
-                    [Op.gte]: oneHourAgo
-                }
-            }
-        });
+        const recentRequestsResult = await pool.query(
+            'SELECT COUNT(*) FROM otps WHERE phone_number = $1 AND "createdAt" >= $2',
+            [phone_number, oneHourAgo]
+        );
+        const recentRequests = parseInt(recentRequestsResult.rows[0].count, 10);
 
         if (recentRequests >= 3) {
-            await LoginTransaction.create({ phone_number, status: 'rate_limited', ip: req.ip || req.connection.remoteAddress });
+            await logTransaction(phone_number, 'rate_limited', req.ip || req.connection.remoteAddress);
             return res.status(429).json({ status: 'error', message: 'Rate limit exceeded. Try again after an hour.' });
         }
 
@@ -164,10 +191,13 @@ exports.resendOtp = async (req, res) => {
         const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 mins
 
         // Save OTP to DB
-        await OTP.create({ phone_number, otp_code: otpCode, expires_at: expiresAt });
+        await pool.query(
+            'INSERT INTO otps (phone_number, otp_code, expires_at) VALUES ($1, $2, $3)',
+            [phone_number, otpCode, expiresAt]
+        );
 
         // Log transaction
-        await LoginTransaction.create({ phone_number, status: 'success', ip: req.ip || req.connection.remoteAddress });
+        await logTransaction(phone_number, 'success', req.ip || req.connection.remoteAddress);
 
         // 4. Send via Twilio with fallback
         try {

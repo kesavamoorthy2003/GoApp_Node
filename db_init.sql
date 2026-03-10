@@ -1,0 +1,50 @@
+-- Create schema for GoApp
+
+-- 1. Users Table
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    phone_number VARCHAR(20) NOT NULL UNIQUE,
+    role VARCHAR(20) DEFAULT 'user',
+    current_lat DOUBLE PRECISION,
+    current_lng DOUBLE PRECISION,
+    is_online BOOLEAN DEFAULT FALSE,
+    is_available BOOLEAN DEFAULT FALSE,
+    "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2. OTPs Table
+CREATE TABLE IF NOT EXISTS otps (
+    id SERIAL PRIMARY KEY,
+    phone_number VARCHAR(20) NOT NULL,
+    otp_code VARCHAR(10) NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    verification_attempts INTEGER DEFAULT 0,
+    "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 3. Login Transactions Table
+CREATE TABLE IF NOT EXISTS login_transactions (
+    id SERIAL PRIMARY KEY,
+    phone_number VARCHAR(20) NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    ip VARCHAR(50),
+    timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 4. Ride Requests Table
+CREATE TABLE IF NOT EXISTS ride_requests (
+    id SERIAL PRIMARY KEY,
+    "riderId" INTEGER NOT NULL,
+    pickup_lat DOUBLE PRECISION NOT NULL,
+    pickup_lng DOUBLE PRECISION NOT NULL,
+    drop_lat DOUBLE PRECISION NOT NULL,
+    drop_lng DOUBLE PRECISION NOT NULL,
+    status VARCHAR(20) DEFAULT 'pending',
+    "assignedDriverId" INTEGER,
+    driver_sequence JSONB,
+    status_logs JSONB DEFAULT '[]'::jsonb,
+    "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
