@@ -51,6 +51,7 @@ const notifyNextDriver = async (io, rideId) => {
             [nextDriver.driverId, JSON.stringify(driver_sequence), rideId]
         );
 
+        console.log(`--- DISPATCHING: Ride ${rideId} to Driver ${nextDriver.driverId} ---`);
         console.log('Emitting ride-offer to:', `driver_${nextDriver.driverId}`);
         console.log('EMITTING NOW to room:', `driver_${nextDriver.driverId}`);
         // Notify the new driver
@@ -60,6 +61,12 @@ const notifyNextDriver = async (io, rideId) => {
             drop: { lat: rideParams.drop_lat, lng: rideParams.drop_lng },
             riderId: rideParams.riderId,
         });
+        console.log(`Notification emitted to driver: ${nextDriver.driverId}`);
+
+        // Clear existing timeout if any
+        if (rideTimeouts[rideId]) {
+            clearTimeout(rideTimeouts[rideId]);
+        }
 
         // Set the 30-second timeout
         rideTimeouts[rideId] = setTimeout(async () => {
@@ -111,7 +118,7 @@ const handleRequestRide = async (io, socket, data) => {
         console.log('Searching for drivers with role=driver, is_online=true, is_available=true');
         // Find nearby available drivers
         const potentialDriversResult = await pool.query(
-            "SELECT id, phone_number, current_lat, current_lng, is_online, is_available FROM users WHERE role = 'driver'"
+            "SELECT id, phone_number, current_lat, current_lng, is_online, is_available FROM users WHERE role = 'driver' AND is_online = true AND is_available = true"
         );
         const potentialDrivers = potentialDriversResult.rows;
         console.log('DEBUG: Total drivers found in DB (before filtering):', potentialDrivers.length);
@@ -136,11 +143,22 @@ const handleRequestRide = async (io, socket, data) => {
             return;
         }
 
+        socket.emit('ride-status', {
+            type: 'drivers_found',
+            message: 'Nearby drivers identified',
+            count: nearbyDrivers.length,
+            drivers: nearbyDrivers
+        });
+        console.log('SENT: ride-status to rider with count:', nearbyDrivers.length);
+
+        const firstDriverId = nearbyDrivers[0].driverId;
+        const remainingDrivers = nearbyDrivers.slice(1);
+
         // Create the RideRequest record
         const insertQuery = `
             INSERT INTO ride_requests 
-            ("riderId", pickup_lat, pickup_lng, drop_lat, drop_lng, status, driver_sequence, status_logs)
-            VALUES ($1, $2, $3, $4, $5, 'pending', $6::jsonb, '[]'::jsonb) 
+            ("riderId", pickup_lat, pickup_lng, drop_lat, drop_lng, status, "assignedDriverId", driver_sequence, status_logs)
+            VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7::jsonb, '[]'::jsonb) 
             RETURNING id
         `;
         const insertResult = await pool.query(insertQuery, [
@@ -149,15 +167,50 @@ const handleRequestRide = async (io, socket, data) => {
             finalLng,
             drop_lat,
             drop_lng,
-            JSON.stringify(nearbyDrivers)
+            firstDriverId,
+            JSON.stringify(remainingDrivers)
         ]);
 
         const rideRequest = insertResult.rows[0];
+        const rideId = rideRequest.id;
 
-        socket.emit('ride-status', { message: 'Finding a driver...', rideId: rideRequest.id });
+        socket.emit('ride-status', { message: 'Finding a driver...', rideId: rideId });
 
-        // Start the dispatch sequence
-        notifyNextDriver(io, rideRequest.id);
+        // Ensure first notification uses io.to directly in handleRequestRide
+        console.log('Emitting ride-offer to:', `driver_${firstDriverId}`);
+        io.to(`driver_${firstDriverId}`).emit('ride-offer', {
+            rideId: rideId,
+            pickup: { lat: finalLat, lng: finalLng },
+            drop: { lat: drop_lat, lng: drop_lng },
+            riderId: riderId,
+        });
+        console.log(`Notification emitted directly to first driver: driver_${firstDriverId}`);
+
+        // Set the 30-second timeout for the first driver
+        rideTimeouts[rideId] = setTimeout(async () => {
+            console.log(`Driver ${firstDriverId} timed out. Contacting next.`);
+            try {
+                const refreshedRideResult = await pool.query('SELECT * FROM ride_requests WHERE id = $1', [rideId]);
+                if (refreshedRideResult.rows.length > 0) {
+                    const refreshedRide = refreshedRideResult.rows[0];
+                    let currentLogs = refreshedRide.status_logs || [];
+                    if (typeof currentLogs === 'string') currentLogs = JSON.parse(currentLogs);
+
+                    currentLogs.push({
+                        driverId: firstDriverId,
+                        status: 'timeout',
+                        time: new Date()
+                    });
+
+                    await pool.query('UPDATE ride_requests SET status_logs = $1::jsonb WHERE id = $2', [JSON.stringify(currentLogs), rideId]);
+                }
+
+                // Move to next driver
+                notifyNextDriver(io, rideId);
+            } catch (err) {
+                console.error("Error in timeout handler:", err);
+            }
+        }, RIDE_REQUEST_TIMEOUT);
 
     } catch (error) {
         console.error('Error requesting ride:', error);
@@ -165,8 +218,15 @@ const handleRequestRide = async (io, socket, data) => {
     }
 };
 
-const handleAcceptRide = async (io, socket, data) => {
-    const { rideId, driverId } = data;
+const handleAcceptRide = async (io, socket, rawData) => {
+    let data = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+    const rideId = data.rideId || data.ride_id;
+    const driverId = data.driverId || data.driver_id;
+
+    if (!rideId || !driverId) {
+        console.error('handleAcceptRide: Missing rideId or driverId in payload', data);
+        return;
+    }
 
     try {
         const rideRequestResult = await pool.query('SELECT * FROM ride_requests WHERE id = $1', [rideId]);
@@ -193,8 +253,8 @@ const handleAcceptRide = async (io, socket, data) => {
         currentLogs.push({ driverId, status: 'accepted', time: new Date() });
 
         await pool.query(
-            "UPDATE ride_requests SET status = 'accepted', status_logs = $1::jsonb WHERE id = $2",
-            [JSON.stringify(currentLogs), rideId]
+            "UPDATE ride_requests SET status = 'accepted', \"assignedDriverId\" = $1, status_logs = $2::jsonb WHERE id = $3",
+            [driverId, JSON.stringify(currentLogs), rideId]
         );
 
         // Update driver status

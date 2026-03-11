@@ -36,15 +36,54 @@ io.on('connection', (socket) => {
     console.log(`User connected: ${socket.id}`);
 
     // Drivers join a specific room so we can dispatch to them
-    socket.on('join-room', (rawData) => {
-        console.log('--- SERVER: join-room raw data ---', rawData);
-        let data = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
-        const dId = data.driverId || data.userId;
+    socket.on('join-room', async (data) => {
+        console.log('DEBUG: join-room raw data:', data);
+        let dId;
+        if (typeof data === 'string') {
+            try {
+                const parsed = JSON.parse(data);
+                dId = parsed.driverId || parsed.driver_id;
+            } catch (e) {
+                console.error('Error parsing join-room data:', e);
+            }
+        } else if (data) {
+            dId = data.driverId || data.driver_id;
+        }
+
         if (dId) {
             socket.join(`driver_${dId}`);
             console.log(`SUCCESS: Socket ${socket.id} joined room: driver_${dId}`);
-        } else {
-            console.log('CRITICAL: No driverId found in join-room data!');
+
+            try {
+                // Update driver status to online and available
+                await pool.query(
+                    "UPDATE users SET is_online = true, is_available = true WHERE id = $1",
+                    [dId]
+                );
+                console.log(`--- STATUS UPDATE: Driver ${dId} is now Online and Available ---`);
+
+                // Check if the driver is already on an active ride
+                const activeRideResult = await pool.query(
+                    `SELECT id FROM ride_requests WHERE "assignedDriverId" = $1 AND status = 'accepted'`,
+                    [dId]
+                );
+
+                if (activeRideResult.rows.length > 0) {
+                    const rideId = activeRideResult.rows[0].id;
+                    socket.emit('driver-status', {
+                        busy: true,
+                        message: "You have an ongoing ride",
+                        rideId: rideId
+                    });
+                } else {
+                    socket.emit('driver-status', {
+                        busy: false,
+                        message: "You are available for new rides"
+                    });
+                }
+            } catch (err) {
+                console.error('Error checking active ride on join-room:', err);
+            }
         }
     });
 
